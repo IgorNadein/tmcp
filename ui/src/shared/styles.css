@@ -1,0 +1,25 @@
+/* Shared, host-aware UI primitives. */
+:root{color-scheme:light dark;font:14px/1.45 system-ui,-apple-system,sans-serif;--fg:var(--color-text-primary,CanvasText);--muted:var(--color-text-secondary,GrayText);--surface:var(--color-background-secondary,Canvas);--line:var(--color-border-primary,color-mix(in srgb,currentColor 18%,transparent));--mono:ui-monospace,SFMono-Regular,Consolas,monospace;color:var(--fg);background:transparent}
+*{box-sizing:border-box}body{margin:0;padding:12px}
+.card{margin:auto;max-width:760px;padding:4px;overflow-wrap:anywhere}
+h3{margin:0;font-size:16px;font-weight:650;letter-spacing:-.3px}
+.header{display:flex;align-items:center;gap:10px;margin-bottom:12px}
+.header svg{flex:none}.spacer{flex:1}.muted{color:var(--muted);font-size:12px}
+button,input,textarea,select{font:inherit;min-height:44px;color:inherit}
+button,input,select{background:var(--surface);border:1px solid var(--line);border-radius:11px;padding:10px 12px}
+button{cursor:pointer;font-weight:550;display:inline-flex;align-items:center;justify-content:center;gap:6px}
+button:disabled{opacity:.5;cursor:default}
+button:focus-visible,input:focus-visible,textarea:focus-visible,select:focus-visible,summary:focus-visible{outline:2px solid currentColor;outline-offset:2px}
+.primary{background:var(--fg);color:var(--color-background-primary,Canvas);border-color:transparent}
+.row{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+[hidden]{display:none!important}.status,[role=status]{overflow-wrap:anywhere}
+.status{display:flex;align-items:baseline;gap:6px;font-size:13px;font-weight:550;line-height:1.45;color:var(--fg);margin-top:8px;white-space:pre-wrap;min-width:0}
+.status:not(:empty)::before{content:"";display:inline-block;width:7px;height:7px;flex:0 0 7px;border-radius:50%;background:currentColor;align-self:flex-start;margin-top:6px}
+.status[data-tone="success"]{color:var(--color-text-success,light-dark(#16754a,#53b883))}
+.status[data-tone="error"]{color:var(--color-text-danger,light-dark(#b42318,#f17f7f))}
+.status[data-tone="warning"]{color:var(--color-text-warning,light-dark(#96610b,#e3b25a))}
+.status[data-tone="muted"]{color:var(--muted)}
+.status>span{min-width:0;overflow-wrap:anywhere}
+.status:empty{display:none}
+pre{font:12px/1.55 var(--mono);white-space:pre-wrap;overflow-wrap:anywhere;min-width:0;max-width:100%;margin:0}
+svg{display:block;width:17px;height:17px;flex-shrink:0}

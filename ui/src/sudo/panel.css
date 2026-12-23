@@ -1,0 +1,22 @@
+.card{max-width:560px}
+.icon{display:grid;place-items:center;width:38px;height:38px;background:var(--surface);border:1px solid var(--line);border-radius:11px}
+.icon svg{width:21px;height:21px}
+.sub{font-size:12px;color:var(--muted)}
+.command{padding:10px 12px;border:1px solid var(--line);border-radius:11px;margin:12px 0}
+.command pre{margin-top:4px}
+.password{display:flex;align-items:center;gap:6px;border:1px solid var(--line);background:var(--surface);border-radius:11px;padding:0 10px}
+.password:focus-within{outline:1px solid currentColor}
+#pw{min-width:0;flex:1;background:transparent;border:0;padding:10px 0;font-size:16px;outline:none}
+#pw:focus-visible{outline:none}
+#reveal{background:transparent;border:0;padding:8px;min-width:44px}
+#formwrap .row{margin-top:10px}
+#submit,#cancel{flex:1}
+#renew,#continue{width:100%;margin-top:8px}
+.compact-actions:has(button:not([hidden])){margin-top:8px}
+.compact-actions button{flex:1}
+#command-details summary,#sudo-output-details summary{cursor:pointer;color:var(--muted);font-size:12px;padding:4px 0}
+#command-details[open]+#command-display,#sudo-output-details[open]+#output{display:none}
+#command-display{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:5;overflow:hidden}
+#output{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:8;overflow:hidden}
+#output-box{padding:10px 12px;background:var(--surface);border-radius:10px;margin-top:8px;min-width:0}
+.safe{font-size:11px;color:var(--muted);margin-top:10px}

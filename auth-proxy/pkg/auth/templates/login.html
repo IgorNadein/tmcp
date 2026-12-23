@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<meta name="color-scheme" content="light dark">
+<title>{{if .Expired}}Request unavailable{{else if .Consent}}Authorize access{{else}}Sign in{{end}} · Termux</title>
+<style>
+:root{color-scheme:light dark;--bg:#f4f5f7;--panel:#fff;--fg:#191c22;--muted:#626976;--line:#dce0e6;--accent:#2456c4;--accent-fg:#fff;--busy:#e3e7ed;--busy-fg:#4b5565;--error:#ac2332}
+@media(prefers-color-scheme:dark){:root{--bg:#111317;--panel:#1b1e24;--fg:#f0f2f5;--muted:#adb5c2;--line:#393f49;--accent:#a9c5ff;--accent-fg:#142b58;--busy:#353b46;--busy-fg:#c4cbd5;--error:#ffb4bc}}
+*{box-sizing:border-box}body{margin:0;padding:24px 16px;min-height:100vh;min-height:100dvh;background:var(--bg);color:var(--fg);font:16px/1.5 system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;display:grid;place-items:center}
+main{width:100%;max-width:440px;background:var(--panel);border:1px solid var(--line);border-radius:20px;padding:clamp(20px,6vw,32px);box-shadow:0 12px 40px #0000000d}
+.brand{display:flex;align-items:center;gap:12px;margin-bottom:24px}.mark{width:44px;height:44px;border-radius:12px;background:var(--fg);color:var(--panel);display:grid;place-items:center;flex:none}.brand strong{font-size:20px;letter-spacing:-.4px}.brand small{display:block;color:var(--muted);font-size:12px}
+h1{font-size:23px;line-height:1.25;letter-spacing:-.45px;margin:0 0 12px}p{margin:0 0 16px}.muted{color:var(--muted);font-size:13px}.target{border:1px solid var(--line);border-radius:12px;padding:12px;margin:18px 0;overflow-wrap:anywhere}.target small{display:block;color:var(--muted);font-size:12px}.target strong{display:block;font-size:15px;margin-top:3px}
+label{display:block;font-size:13px;font-weight:600;margin:0 0 8px}input,button,a.provider{font:inherit}input{width:100%;min-height:50px;border:1px solid var(--line);border-radius:10px;padding:12px;color:var(--fg);background:var(--panel);font-size:16px}
+.field{position:relative}.field input{padding-right:70px}.reveal{position:absolute;right:5px;top:5px;bottom:5px;padding:0 9px;border:0;background:transparent;color:var(--muted);font-size:13px;cursor:pointer}
+button.primary,a.provider{min-height:50px;border:1px solid transparent;border-radius:11px;width:100%;display:flex;align-items:center;justify-content:center;gap:10px;text-decoration:none;padding:12px 15px;font-weight:650;cursor:pointer}
+button.primary{margin-top:20px;background:var(--accent);color:var(--accent-fg)}button.primary:disabled{background:var(--busy);color:var(--busy-fg);cursor:wait}button:focus-visible,input:focus-visible,a:focus-visible{outline:2px solid var(--accent);outline-offset:3px}
+.spinner{display:none;width:18px;height:18px;border:2px solid currentColor;border-right-color:transparent;border-radius:50%;animation:spin .85s linear infinite}.busy .spinner{display:inline-block}@keyframes spin{to{transform:rotate(360deg)}}@media(prefers-reduced-motion:reduce){.spinner{animation:none}}
+.error{color:var(--error);font-size:14px;margin:12px 0 0}.status{color:var(--muted);font-size:13px;min-height:20px;margin-top:12px}.footer{border-top:1px solid var(--line);padding-top:16px;margin-top:16px;font-size:12px;color:var(--muted);line-height:1.5}a.provider{border-color:var(--line);color:var(--fg);margin-top:10px}.divider{text-align:center;color:var(--muted);font-size:13px;margin:16px 0}[hidden]{display:none!important}
+</style>
+</head>
+<body><main>
+<div class="brand"><div class="mark"><svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 7 6 5-6 5m8 0h6"/></svg></div><div><strong>Termux</strong><small>Secure MCP connection</small></div></div>
+{{if .Expired}}
+<h1>Request unavailable</h1><p>This authorization request has expired or has already been used.</p><p class="muted">Return to your MCP client and start a new connection. Do not resubmit this page.</p>
+{{else}}
+<h1>{{if .Consent}}{{if .HasPassword}}Sign in and authorize{{else}}Authorize access{{end}}{{else}}Sign in{{end}}</h1>
+{{if .Consent}}<p>Allow the requesting application to access Termux.</p><div class="target"><small>Return address</small><strong>{{.Host}}</strong></div><p class="muted">This connection may run commands and access data on your device. Approve only a client you trust.</p>{{else}}<p class="muted">Authenticate to continue to your MCP connection.</p>{{end}}
+{{if or .Consent .HasPassword}}
+<form method="post" action="{{.Action}}" id="login-form" autocomplete="on">
+{{if .Consent}}<input type="hidden" name="approve" value="yes">{{end}}
+{{if .HasPassword}}<label for="password">Password</label><div class="field"><input type="password" id="password" name="password" autocomplete="current-password" autocapitalize="none" spellcheck="false" required><button type="button" class="reveal" id="reveal" aria-label="Show password" aria-pressed="false">Show</button></div>{{end}}
+{{if .PasswordError}}<p role="alert" class="error">{{.PasswordError}}</p>{{end}}
+<button type="submit" class="primary" id="submit"><span class="spinner" aria-hidden="true"></span><span id="button-label">{{if .Consent}}{{if .HasPassword}}Sign in and authorize{{else}}Authorize{{end}}{{else}}Sign in{{end}}</span></button>
+<p id="status" class="status" role="status" aria-live="polite"></p>
+</form>
+{{end}}
+{{if and .HasPassword (gt (len .Providers) 0)}}<p class="divider">or</p>{{end}}
+{{range .Providers}}<a href="{{.AuthURL}}" class="provider">Sign in with {{.Name}}</a>{{end}}
+{{if .Consent}}<div class="footer">After approval, your browser will return to the requesting application. You can close this page to cancel.</div>{{else}}<div class="footer">OAuth authorization · Termux</div>{{end}}
+{{end}}
+</main>
+<script>
+(function(){
+const form=document.getElementById("login-form"),button=document.getElementById("submit"),label=document.getElementById("button-label"),status=document.getElementById("status"),field=document.getElementById("password"),reveal=document.getElementById("reveal");
+if(!form||!button)return;
+const initial=label.textContent;let busy=false,waitTimer=null;
+function delayed(reloadPage=false){
+ if(!busy)return;
+ clearTimeout(waitTimer);
+ button.classList.remove("busy");
+ // Recover with a fresh GET, never by repeating an uncertain POST.
+ button.type="button";button.disabled=false;
+ if(reveal)reveal.disabled=false;
+ label.textContent="Check request";
+ status.textContent="No confirmation after 15 seconds. Reloading the request. If already connected, return to your MCP client.";
+ form.removeAttribute("aria-busy");
+ if(reloadPage)window.location.replace(form.action);
+}
+if(reveal&&field)reveal.addEventListener("click",()=>{const show=field.type==="password";field.type=show?"text":"password";reveal.textContent=show?"Hide":"Show";reveal.setAttribute("aria-label",show?"Hide password":"Show password");reveal.setAttribute("aria-pressed",String(show));});
+button.addEventListener("click",()=>{
+ if(busy&&button.type==="button")window.location.replace(form.action);
+});
+form.addEventListener("submit",event=>{
+ if(busy){event.preventDefault();return;}
+ busy=true;form.setAttribute("aria-busy","true");button.disabled=true;button.classList.add("busy");if(reveal)reveal.disabled=true;
+ label.textContent=field?"Signing in…":"Authorizing…";status.textContent="Submitting request. Waiting for the server… If there is no response after 15 seconds, check the connection in your MCP client. Do not submit again.";
+ waitTimer=setTimeout(()=>delayed(true),15000);
+});
+window.addEventListener("pageshow",()=>{
+ if(busy){delayed();return;}
+ clearTimeout(waitTimer);form.removeAttribute("aria-busy");button.disabled=false;button.classList.remove("busy");if(reveal)reveal.disabled=false;label.textContent=initial;status.textContent="";
+});
+})();
+</script>
+</body></html>

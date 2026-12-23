@@ -1,0 +1,32 @@
+<div class="card">
+  <header class="header">
+    <div class="icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3 4 6v5c0 5 4 8 8 10 4-2 8-5 8-10V6z"/><path d="m9 12 2 2 4-4"/></svg></div>
+    <div><h3>Sudo</h3><div class="sub" id="subtitle">Connecting…</div></div>
+    <span class="spacer"></span><span class="muted" id="countdown" role="status"></span>
+  </header>
+  <div class="command" id="command-box" hidden>
+    <div class="muted">Command · root</div>
+    <details id="command-details" hidden><summary id="command-summary">Full command</summary><pre id="command-full"></pre></details>
+    <pre id="command-display"></pre>
+  </div>
+  <div id="formwrap" hidden>
+    <div class="password">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><rect x="4" y="10" width="16" height="11" rx="3"/><path d="M8 10V7a4 4 0 0 1 8 0v3"/></svg>
+      <input id="pw" type="password" aria-label="sudo password" placeholder="Password" autocomplete="current-password" autocapitalize="none" spellcheck="false">
+      <button id="reveal" type="button" aria-label="Show password" aria-pressed="false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M2 12s4-7 10-7 10 7 10 7-4 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/></svg></button>
+    </div>
+    <div class="row"><button id="cancel" type="button">Cancel</button><button id="submit" class="primary" type="button">Authorize</button></div>
+    <div class="safe">Direct HTTPS · password stays out of chat.</div>
+  </div>
+  <div class="status" id="status" role="status" aria-live="polite"></div>
+  <div id="output-box" hidden>
+    <details id="sudo-output-details" hidden><summary id="sudo-output-summary">Full output</summary><pre id="sudo-output-full"></pre></details>
+    <pre id="output"></pre>
+  </div>
+  <div class="row compact-actions">
+    <button id="check" type="button" hidden>Check status</button>
+    <button id="minimize" type="button" hidden aria-expanded="true" aria-controls="command-box output-box">Collapse</button>
+  </div>
+  <button id="renew" type="button" hidden>New request</button>
+  <button id="continue" type="button" hidden>Continue</button>
+</div>

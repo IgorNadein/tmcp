@@ -1,0 +1,3 @@
+* text=auto
+# Preserve byte-identical historical and active resource payloads.
+native/termux_mcp/*.html -text

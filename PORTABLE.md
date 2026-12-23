@@ -1,0 +1,9 @@
+# TMCP — portable pilot (Android/Termux)
+
+This is a fresh-install, headless pilot derived from the Termux-MCP source distribution and modified MCP Auth Proxy. The original licenses remain in native/LICENSE (AGPL-3.0) and auth-proxy/LICENSE (MIT). See original provenance in native/PROVENANCE.md and docs/AUTH-PROXY.md.
+
+Use the current Termux app from F-Droid or its official GitHub releases. Do not mix APK signatures. Run `pkg update`, `pkg install git`, then clone this repository and run `bash install.sh` from the clone. The administrator must supply the public hostname, tunnel UUID and only the dedicated tunnel credentials JSON via a secure private channel. Do not use a Cloudflare account certificate, personal API token or shared OAuth database. Do not paste credentials into a chat or commit them. The installer verifies the tunnel ID, imports credentials into private Termux storage and builds the OAuth proxy locally.
+
+Then run `tmcp --auth-password` in the local Termux terminal, choose your own password, and run `tmcp`. Connect your MCP-compatible client to `https://<hostname>/mcp` and follow OAuth login. `tmcp --status` checks the three endpoints. Run `tmcp --auth-disable` after enrolling trusted clients to disable further enrollment while retaining existing tokens. Android battery optimization should be disabled for Termux if the device owner wants persistent access.
+
+Do not install this pilot over an existing TMCP. Desktop/X11 and Chromium provisioning are not part of this pilot; the legacy deployment-specific CLI is not distributed. Optional Gmail/GitHub/SSH integrations require independent enrollment by the device owner. The owner must understand that authorized clients may execute shell commands and access files with Termux permissions. This is a test build; verify on a fresh device before production use.

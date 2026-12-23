@@ -1,0 +1,890 @@
+import base64
+import logging
+import os
+import signal
+import subprocess
+import threading
+import time
+import uuid
+from typing import Callable, Optional
+
+
+from . import mcp_bridge
+from . import mcp_config as cfg
+from .config import COMMAND_TIMEOUT, HOME, MAX_OUTPUT_BYTES
+from .file_transfer import DEFS as FILE_DEFS, NAMES as FILE_NAMES, run as run_file_tool
+from .file_manager import DEFS as FM_DEFS, NAMES as FM_NAMES, URI as FM_URI, URI_V1 as FM_URI_V1, resource as fm_resource, resource_info as fm_resource_info, run as run_fm_tool
+from .jobs import DEFS as JOB_DEFS, NAMES as JOB_NAMES, URI as JOB_URI, URI_V1 as JOB_URI_V1, resource as job_resource, resource_info as job_resource_info, run as run_job_tool
+from .gmail_tools import GMAIL_TOOL_DEFS, GMAIL_TOOLS, run_gmail_tool
+from .ssh_tools import (SSH_TOOL_DEFS, SSH_TOOLS, list_ssh_resources,
+                        read_ssh_resource, run_ssh_tool)
+from .safety import snapshot_targets_from_command
+from .security import get_risk_assessment
+from .shell import preprocess, set_current_dir
+from .styling import STYLE_TOOLS, run_style_tool
+from .terminal import interactive_program, run_terminal_tool
+from .terminal_ui import TERMINAL_UI_URI, TERMINAL_UI_V7_URI, TERMINAL_UI_V6_URI, TERMINAL_UI_V5_URI, TERMINAL_UI_V4_URI, TERMINAL_UI_V3_URI, TERMINAL_UI_V2_URI, TERMINAL_UI_LEGACY_URI, terminal_resource, terminal_resource_info
+from .utils import expand_home, kill_process_group, shell_quote, split_cd_chain
+from .websocket import _session_capture, _spawn_auto_input
+
+
+logger = logging.getLogger(__name__)
+
+
+PARSE_ERROR = -32700
+INVALID_REQUEST = -32600
+METHOD_NOT_FOUND = -32601
+INVALID_PARAMS = -32602
+INTERNAL_ERROR = -32603
+
+
+DEFAULT_TMUX_SESSION = "termux-mcp"
+_TRUNCATION_MARKER = (
+    f"\n[Output truncated: max {MAX_OUTPUT_BYTES} bytes — "
+    f"full output not sent]\n"
+)
+
+
+NATIVE_TOOL_DEFS = [
+    {
+        "name": "run",
+        "description": (
+            "Execute a shell command in Termux with streaming output. "
+            "Maintains persistent cd state for this MCP session. Long jobs: "
+            "use job_start to display a live command monitor in chat. Risky commands are "
+            "blocked or need confirmed: true."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "cmd": {"type": "string", "description": "Shell command"},
+                "confirmed": {"type": "boolean",
+                              "description": "Acknowledge a risk warning",
+                              "default": False},
+            },
+            "required": ["cmd"],
+        },
+    },
+    {
+        "name": "cancel",
+        "description": "Cancel the command currently running in this session.",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "session_start",
+        "description": "Start (or ensure) a persistent tmux session.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "session": {"type": "string",
+                            "description": "Session name",
+                            "default": DEFAULT_TMUX_SESSION},
+            },
+        },
+    },
+    {
+        "name": "session_run",
+        "description": (
+            "Run a command in a tmux session WITHOUT blocking — returns "
+            "immediately with initial output; poll with session_poll. For new non-interactive long commands, prefer job_start with a live chat monitor."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "session": {"type": "string",
+                            "description": "Session name",
+                            "default": DEFAULT_TMUX_SESSION},
+                "cmd": {"type": "string",
+                        "description": "Command to run in the session"},
+            },
+            "required": ["cmd"],
+        },
+    },
+    {
+        "name": "session_poll",
+        "description": "Get new output from a running tmux session.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "session": {"type": "string",
+                            "description": "Session name",
+                            "default": DEFAULT_TMUX_SESSION},
+            },
+        },
+    },
+    {
+        "name": "session_list",
+        "description": "List live tmux sessions.",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "session_kill",
+        "description": "Kill a tmux session.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "session": {"type": "string",
+                            "description": "Session name",
+                            "default": DEFAULT_TMUX_SESSION},
+            },
+        },
+    },
+
+    # ── Interactive terminal (PTY) ────────────────────────────────────────
+    {
+        "name": "terminal_open",
+        "_meta": {"ui": {"resourceUri": TERMINAL_UI_URI},
+                  "openai/outputTemplate": TERMINAL_UI_URI},
+        "description": (
+            "Open a live interactive terminal (a real PTY). The user sees it "
+            "and can type into it alongside you. Use this INSTEAD OF run for "
+            "anything that needs a terminal: cmatrix, vim, vi, nano, emacs, "
+            "htop, top, less, more, man, fzf, lazygit, tmux, ssh, mysql, psql, "
+            "sqlite3, python, python3, node, irb, and any full-screen or "
+            "prompt-driven program. Also use it when a command would wait for "
+            "input (a password, a y/n prompt, an editor). Returns a session id."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "cmd": {"type": "string",
+                        "description": "Optional command to start immediately"},
+                "cols": {"type": "integer", "default": 80},
+                "rows": {"type": "integer", "default": 24},
+                "confirmed": {"type": "boolean",
+                              "description": "Acknowledge a risk warning",
+                              "default": False},
+            },
+        },
+    },
+    {
+        "name": "terminal_run",
+        "description": (
+            "Type a command into an open terminal and press Enter. Risk-checked "
+            "the same way run is. Use this to launch an interactive program in "
+            "an existing session."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "session": {"type": "string",
+                            "description": "Session id from terminal_open"},
+                "cmd": {"type": "string", "description": "Command to type"},
+                "confirmed": {"type": "boolean",
+                              "description": "Acknowledge a risk warning",
+                              "default": False},
+            },
+            "required": ["session", "cmd"],
+        },
+    },
+    {
+        "name": "terminal_send",
+        "description": (
+            "Send raw keystrokes to an open terminal — for driving a program "
+            "that is waiting for input, not for running commands (use "
+            "terminal_run for that). Control characters: Ctrl+C '\\u0003', "
+            "Ctrl+D '\\u0004', Ctrl+Z '\\u001a', Ctrl+L '\\u000c', Escape "
+            "'\\u001b', Enter '\\r', Tab '\\t'. Arrow keys: '\\u001b[A' up, "
+            "'\\u001b[B' down, '\\u001b[C' right, '\\u001b[D' left."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "session": {"type": "string"},
+                "data": {"type": "string",
+                         "description": "Raw characters to send"},
+            },
+            "required": ["session", "data"],
+        },
+    },
+    {
+        "name": "terminal_read",
+        "description": (
+            "Read what an open terminal currently shows. Returns recent screen "
+            "text with control sequences stripped. Prefer this over asking the "
+            "user to copy output."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "session": {"type": "string"},
+                "max_bytes": {"type": "integer", "default": 4000},
+            },
+            "required": ["session"],
+        },
+    },
+    {
+        "name": "terminal_list",
+        "description": "List open terminal sessions and whether the user is watching.",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "terminal_close",
+        "description": "Close a terminal session, terminating its shell and any program in it.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "session": {"type": "string"},
+            },
+            "required": ["session"],
+        },
+    },
+
+    {
+        "name": "theme_list",
+        "description": (
+            "List the Termux colour themes that can be applied. Use this "
+            "first to find a name the user will recognise. Some names exist "
+            "as both dark and light."
+        ),
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "theme_preview",
+        "description": (
+            "Show what a theme looks like without applying it — one name as "
+            "theme, or several at once as themes. Nothing on the device "
+            "changes, and the app draws the palette for the user, so use "
+            "this to offer two or three options when they have not decided. "
+            "Then call theme_apply with the one they pick."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "theme": {"type": "string", "description": "Theme name"},
+                "themes": {
+                    "type": "array", "items": {"type": "string"},
+                    "description": "Several names, previewed in one call",
+                },
+                "shade": {"type": "string",
+                          "description": "dark or light, when both exist"},
+            },
+        },
+    },
+    {
+        "name": "theme_apply",
+        "description": (
+            "Apply a colour theme to the user's Termux, changing how every "
+            "shell on the device looks. Returns the palette so the user can "
+            "see it. Needs confirmed: true — the first call returns a "
+            "confirmation request to put to the user."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "theme": {"type": "string", "description": "Theme name"},
+                "shade": {"type": "string",
+                          "description": "dark or light, when both exist"},
+                "confirmed": {"type": "boolean", "default": False},
+            },
+            "required": ["theme"],
+        },
+    },
+    {
+        "name": "theme_revert",
+        "description": (
+            "Undo a theme change: either restore the colours that were in "
+            "place before the last one, or go back to Termux's own defaults. "
+            "Needs confirmed: true."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "to": {"type": "string",
+                       "description": "'previous' (default) or 'default'",
+                       "default": "previous"},
+                "confirmed": {"type": "boolean", "default": False},
+            },
+        },
+    },
+    {
+        "name": "font",
+        "description": (
+            "Preview terminal text styles — figlet and toilet fonts — by "
+            "drawing a sample word in them. action: \"list\" names what is "
+            "installed (optionally filtered with query); action: \"preview\" "
+            "draws the sample in one or more fonts so the user can choose. "
+            "Nothing is installed or changed and no real terminal font is "
+            "touched — this only draws. Put the chosen font name into "
+            "banner_render to use it."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string",
+                           "description": "'list' or 'preview'",
+                           "default": "preview"},
+                "text": {"type": "string",
+                         "description": "Sample to draw, under 40 characters"},
+                "fonts": {"type": "string",
+                          "description": "Comma-separated font names to draw"},
+                "query": {"type": "string",
+                          "description": "For action: list — filter by name"},
+                "filter": {"type": "string",
+                           "description": "toilet effect, e.g. metal, border, flip"},
+            },
+        },
+    },
+    {
+        "name": "banner_render",
+        "description": (
+            "Render text as a large ASCII banner with figlet. Use this rather "
+            "than drawing the art yourself — the user sees the result "
+            "immediately, and it can then be written to the terminal's "
+            "message of the day."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "text": {"type": "string",
+                         "description": "Text to render, under 60 characters"},
+                "font": {"type": "string",
+                         "description": "figlet font name, optional"},
+            },
+            "required": ["text"],
+        },
+    },
+]
+
+
+NATIVE_TOOL_DEFS.extend(FILE_DEFS)
+NATIVE_TOOL_DEFS.extend(FM_DEFS)
+NATIVE_TOOL_DEFS.extend(JOB_DEFS)
+NATIVE_TOOL_DEFS.extend(GMAIL_TOOL_DEFS)
+NATIVE_TOOL_DEFS.extend(SSH_TOOL_DEFS)
+
+
+class RpcError(Exception):
+    def __init__(self, code: int, message: str) -> None:
+        super().__init__(message)
+        self.code = code
+
+
+class MCPSession:
+
+    def __init__(self, sid: str, transport: str) -> None:
+        self.sid = sid
+        self.transport = transport
+        self.cwd = HOME
+        self.created = time.time()
+        self.protocol_version: Optional[str] = None
+        self.lock = threading.Lock()
+        self.killed = threading.Event()
+        self.closed = threading.Event()
+        self.active_pid: Optional[int] = None
+        self.on_line: Optional[Callable[[str], None]] = None
+        self.tmux_seen = {}
+        self.last_used = time.monotonic()
+
+    def touch(self) -> None:
+        self.last_used = time.monotonic()
+
+    def expired(self, ttl: float) -> bool:
+        return time.monotonic() - self.last_used > ttl
+
+    def kill_active(self) -> bool:
+        pid = self.active_pid
+        if pid is None:
+            return False
+        return _kill_process_group(pid)
+
+
+def _kill_process_group(pid: int) -> bool:
+    killpg = getattr(os, "killpg", None)
+    getpgid = getattr(os, "getpgid", None)
+    try:
+        if killpg is not None and getpgid is not None:
+            killpg(getpgid(pid), signal.SIGTERM)
+        else:
+            os.kill(pid, signal.SIGTERM)
+        return True
+    except (ProcessLookupError, OSError):
+        return False
+
+
+_SESSIONS = {}
+_SESSIONS_LOCK = threading.Lock()
+
+
+def create_session(transport: str) -> MCPSession:
+    sid = uuid.uuid4().hex
+    session = MCPSession(sid, transport)
+    with _SESSIONS_LOCK:
+        _SESSIONS[sid] = session
+    return session
+
+
+def get_session(sid: str, touch: bool = True):
+    with _SESSIONS_LOCK:
+        session = _SESSIONS.get(sid)
+        if session is None:
+            return None
+        if session.expired(cfg.session_ttl()):
+            _SESSIONS.pop(sid, None)
+            return None
+    if touch:
+        session.touch()
+    return session
+
+
+def drop_session(sid: str) -> None:
+    with _SESSIONS_LOCK:
+        session = _SESSIONS.pop(sid, None)
+    if session is not None:
+        session.killed.set()
+        session.kill_active()
+        session.closed.set()
+
+
+def active_session_count() -> int:
+    with _SESSIONS_LOCK:
+        return len(_SESSIONS)
+
+
+
+def _local_integrations_context() -> str:
+    """Include user-owned, non-secret infrastructure notes in MCP initialization."""
+    notes_path = os.path.expanduser("~/.termux-mcp/INTEGRATIONS.md")
+    try:
+        with open(notes_path, "r", encoding="utf-8") as f:
+            return "\n\nLocal integrations context:\n" + f.read()[:5000]
+    except OSError:
+        return ""
+
+
+def server_info() -> dict:
+    implementation = {
+        "name": cfg.SERVER_NAME,
+        "version": cfg.SERVER_VERSION,
+        "title": "Termux",
+        "description": (
+            "Termux shell, Android device tools, Gmail, GitHub, and optional local integrations."
+        ),
+    }
+    icon_path = os.path.expanduser("~/.termux-mcp/assets/icon.png")
+    try:
+        with open(icon_path, "rb") as f:
+            payload = base64.b64encode(f.read()).decode("ascii")
+        implementation["icons"] = [{
+            "src": "data:image/png;base64," + payload,
+            "mimeType": "image/png",
+            "sizes": ["128x128"],
+        }]
+    except OSError:
+        logger.warning("MCP icon not available: %s", icon_path)
+
+    return {
+        "protocolVersion": cfg.DEFAULT_PROTOCOL_VERSION,
+        "capabilities": {"tools": {}, "resources": {"subscribe": False, "listChanged": False}},
+        "serverInfo": implementation,
+        "instructions": (
+            "Termux shell + device tools on this Android device. Commands "
+            "stream output; risky commands are blocked or require "
+            "confirmed:true. Deletes move to ~/termuxGPT/trash and file "
+            "overwrites are snapshotted under ~/termuxGPT/snapshots. "
+            "For long non-interactive jobs use job_start; open its live monitor rather than repeatedly checking in chat. SSH access uses "
+            "key authentication only. For remote sudo, use ssh_sudo_start and "
+            "the secure UI; never ask for or accept sudo passwords in chat."
+        ) + _local_integrations_context(),
+    }
+
+
+def negotiate_protocol(client_version) -> str:
+    if client_version in cfg.SUPPORTED_PROTOCOL_VERSIONS:
+        return client_version
+    return cfg.DEFAULT_PROTOCOL_VERSION
+
+
+def _cd_into(session: MCPSession, raw_cmd: str):
+    path_part, chained = split_cd_chain(raw_cmd[2:].strip())
+    if not path_part or path_part == "~":
+        session.cwd = HOME
+        return True, HOME, chained
+    raw_path = expand_home(path_part, HOME)
+    new_path = os.path.abspath(
+        raw_path if os.path.isabs(raw_path)
+        else os.path.join(session.cwd, raw_path)
+    )
+    if os.path.isdir(new_path):
+        session.cwd = new_path
+        return True, session.cwd, chained
+    return False, f"Directory not found: {new_path}", None
+
+
+def _notify(session: MCPSession, line: str) -> None:
+    cb = session.on_line
+    if cb is not None:
+        try:
+            cb(line)
+        except Exception:
+            session.on_line = None
+
+
+def _execute_command(session: MCPSession, raw_cmd: str) -> dict:
+    session.killed.clear()
+    process = None
+    watchdog = None
+    sent_bytes = 0
+    truncated = False
+    chunks = []
+
+    def append(text: str) -> None:
+        chunks.append(text)
+        _notify(session, text)
+
+    try:
+        setsid = getattr(os, "setsid", None)
+        kwargs = {"shell": True, "stdout": subprocess.PIPE,
+                  "stderr": subprocess.STDOUT, "stdin": subprocess.PIPE,
+                  "text": True, "cwd": session.cwd}
+        if setsid is not None:
+            kwargs["preexec_fn"] = setsid
+        process = subprocess.Popen(
+            f"export PAGER=cat; {preprocess(raw_cmd)}", **kwargs
+        )
+        session.active_pid = process.pid
+        _spawn_auto_input(process, raw_cmd)
+
+        if COMMAND_TIMEOUT > 0:
+            def _watchdog():
+                try:
+                    process.wait(timeout=COMMAND_TIMEOUT)
+                except subprocess.TimeoutExpired:
+                    session.killed.set()
+                    session.kill_active()
+                    try:
+                        process.kill()
+                    except Exception:
+                        pass
+            watchdog = threading.Thread(target=_watchdog, daemon=True)
+            watchdog.start()
+
+        stdout = process.stdout
+        if stdout is None:
+            append("\n❌ Error: no stdout pipe\n")
+            process.wait()
+        for line in stdout or []:
+            if session.killed.is_set():
+                append("\nCancelled\n")
+                break
+            sent_bytes += len(line.encode())
+            if sent_bytes <= MAX_OUTPUT_BYTES:
+                append(line)
+            elif not truncated:
+                truncated = True
+                append(_TRUNCATION_MARKER)
+
+        if watchdog is not None:
+            watchdog.join(timeout=2)
+
+        if not session.killed.is_set():
+            if process.returncode is None:
+                try:
+                    process.wait(timeout=2)
+                except Exception:
+                    pass
+            if process.returncode is None:
+                append("\nExit: (process detached)\n")
+            elif process.returncode == 0:
+                append("\n✅ Done\n")
+            else:
+                append(f"\n❌ Exit code: {process.returncode}\n")
+    except Exception as e:
+        append(f"\n❌ Error: {e}\n")
+    finally:
+        # Reap the child if the stream ended without it exiting — a dropped
+        # client or an exception above would otherwise leak a live process.
+        kill_process_group(process)
+        session.active_pid = None
+
+    meta = mcp_bridge.analyze_output("".join(chunks))
+    return {"text": meta["text"], "is_error": _error_from_meta(meta)}
+
+
+def _error_from_meta(meta: dict) -> bool:
+    code = meta["exit_code"]
+    return meta["error"] or meta["timed_out"] or (code not in (None, 0))
+
+
+def _tool_run(session: MCPSession, params: dict) -> dict:
+    p = params or {}
+    cmd = str(p.get("cmd", "")).strip()
+    confirmed = bool(p.get("confirmed", False))
+    if not cmd:
+        return {"text": "Missing 'cmd'", "is_error": True}
+
+    risk = get_risk_assessment(cmd)
+    if risk["blocked"]:
+        return {"text": risk["message"], "is_error": True}
+    if risk["requires_confirmation"] and not confirmed:
+        return {
+            "text": (risk["message"] + "\n\nRe-invoke with `confirmed: true` "
+                     "to proceed."),
+            "is_error": False,
+        }
+
+    # Backstop for the routing decision. The tool descriptions ask the model to
+    # use terminal_open for these, but the cost of it forgetting is a command
+    # that never returns: no tty means the program cannot draw, and
+    # COMMAND_TIMEOUT=0 means nothing kills it. Suggest rather than redirect —
+    # the model can insist with confirmed: true, and behaviour stays predictable.
+    interactive = interactive_program(cmd)
+    if interactive and not confirmed:
+        return {
+            "text": (
+                f"`{interactive}` needs a terminal. `run` gives it a pipe, not a "
+                f"tty, so it cannot draw and will likely block forever waiting "
+                f"for input.\n\nUse `terminal_open` (optionally with cmd) to run "
+                f"it in a real terminal the user can see and type into.\n\nIf you "
+                f"genuinely want it non-interactively, re-invoke with "
+                f"`confirmed: true`."
+            ),
+            "is_error": False,
+        }
+
+    snaps = snapshot_targets_from_command(cmd)
+    if snaps and not cmd.startswith("cd"):
+        hint = "; ".join(f"snapshot: {s}" for s in snaps)
+        cmd = f"echo {shell_quote(hint)}; {cmd}"
+    elif snaps:
+        logger.info("Snapshots taken (cd command, not echoed): %s", snaps)
+
+    if cmd.startswith("cd"):
+        ok, msg, chained = _cd_into(session, cmd)
+        if not ok:
+            return {"text": str(msg), "is_error": True}
+        if chained is None:
+            return {"text": str(msg), "is_error": False}
+        return _execute_command(session, chained)
+    return _execute_command(session, cmd)
+
+
+def _tool_cancel(session: MCPSession) -> dict:
+    session.killed.set()
+    ok = session.kill_active()
+    return {"text": ("Cancelled." if ok else "Nothing running."),
+            "is_error": False, "cancelled": ok}
+
+
+def _ensure_tmux(session: MCPSession, name: str) -> None:
+    alive = os.popen(
+        f"tmux has-session -t {name} 2>/dev/null && echo yes || echo no"
+    ).read().strip() == "yes"
+    if not alive:
+        os.system(f"tmux new-session -d -s {name} 2>/dev/null")
+        os.system(f"tmux set-option -t {name} history-limit 20000 2>/dev/null")
+    session.tmux_seen.setdefault(name, 0)
+
+
+def _tool_session(session: MCPSession, name: str, params: dict) -> dict:
+    p = params or {}
+    sess_name = str(p.get("session") or DEFAULT_TMUX_SESSION)
+
+    if name == "session_start":
+        _ensure_tmux(session, sess_name)
+        return {"text": f"Session '{sess_name}' ready.", "is_error": False}
+
+    if name == "session_list":
+        out = os.popen(
+            "tmux list-sessions 2>/dev/null || echo 'No sessions (tmux not installed?)'"
+        ).read().strip()
+        return {"text": out, "is_error": False}
+
+    if name == "session_kill":
+        os.system(f"tmux kill-session -t {sess_name} 2>/dev/null")
+        session.tmux_seen.pop(sess_name, None)
+        return {"text": f"Killed: {sess_name}", "is_error": False}
+
+    if name == "session_run":
+        cmd = str(p.get("cmd", "")).strip()
+        if not cmd:
+            return {"text": "Missing cmd", "is_error": True}
+        _ensure_tmux(session, sess_name)
+        os.system(f"tmux send-keys -t {sess_name} {shell_quote(cmd)} Enter")
+        time.sleep(1.2)
+        seen = session.tmux_seen[sess_name]
+        initial, session.tmux_seen[sess_name] = _session_capture(
+            sess_name, seen)
+        preview = initial.strip()
+        if len(preview) > 2000:
+            preview = preview[-2000:]
+        return {"text": (
+            f"Started in session '{sess_name}':\n{preview or '(no output yet — use session_poll)'}"
+        ), "is_error": False}
+
+    if name == "session_poll":
+        _ensure_tmux(session, sess_name)
+        seen = session.tmux_seen[sess_name]
+        output, session.tmux_seen[sess_name] = _session_capture(
+            sess_name, seen)
+        alive = os.popen(
+            f"tmux has-session -t {sess_name} 2>/dev/null && echo yes || echo no"
+        ).read().strip() == "yes"
+        preview = output.strip()
+        if len(preview) > 4000:
+            preview = preview[-4000:]
+        return {"text": preview or "(no new output)",
+                "is_error": False, "running": alive}
+
+    return {"text": f"Unknown session tool: {name}", "is_error": True}
+
+
+def _tool_terminal(session: MCPSession, name: str, params: dict) -> dict:
+    return run_terminal_tool(name, params)
+
+
+def invoke_tool(session: MCPSession, name: str, params: dict,
+                on_progress=None) -> dict:
+    p = params or {}
+    if not isinstance(p, dict):
+        raise RpcError(INVALID_PARAMS, "Tool arguments must be an object")
+
+    if name == "cancel":
+        return _tool_cancel(session)
+
+    old_cb = session.on_line
+    session.on_line = on_progress
+    try:
+        if name in NATIVE_NAMES:
+            with session.lock:
+                if name == "run":
+                    return _tool_run(session, p)
+                if name.startswith("terminal_"):
+                    return _tool_terminal(session, name, p)
+                if name in STYLE_TOOLS:
+                    return run_style_tool(name, p)
+                if name in JOB_NAMES:
+                    return run_job_tool(name, p, session.cwd)
+                if name in FM_NAMES:
+                    return run_fm_tool(name, p)
+                if name in FILE_NAMES:
+                    return run_file_tool(name, p)
+                if name in GMAIL_TOOLS:
+                    return run_gmail_tool(name, p)
+                if name in SSH_TOOLS:
+                    return run_ssh_tool(name, p)
+                return _tool_session(session, name, p)
+
+        route = mcp_bridge.route_callable(name)
+        if route is None:
+            raise RpcError(INVALID_PARAMS, f"Unknown tool: {name}")
+        with session.lock:
+
+            set_current_dir(session.cwd)
+            vh = mcp_bridge.VirtualHandler()
+            route(vh, p)
+            return mcp_bridge.decode_virtual(vh)
+    finally:
+        session.on_line = old_cb
+
+
+NATIVE_NAMES = frozenset(d["name"] for d in NATIVE_TOOL_DEFS)
+
+
+def tool_list() -> dict:
+    tools = mcp_bridge.build_mcp_tool_list(NATIVE_TOOL_DEFS,
+                                           cfg.tools_filter())
+    app_tools = {"terminal_run", "terminal_read", "terminal_send", "terminal_close", "ssh_profiles", "ssh_run"}
+    tools = [
+        {**tool, "_meta": {**tool.get("_meta", {}), "ui": {**tool.get("_meta", {}).get("ui", {}), "visibility": ["model", "app"]}, "openai/widgetAccessible": True}}
+        if tool.get("name") in app_tools else tool
+        for tool in tools
+    ]
+    return {"tools": tools}
+
+
+def check_tool_allowed(name: str) -> None:
+    if not mcp_bridge.tool_name_allowed(name, cfg.tools_filter()):
+        raise RpcError(INVALID_PARAMS, f"Tool is disabled: {name}")
+
+
+def call_tool(session: MCPSession, name: str, params: dict,
+              on_progress=None) -> dict:
+    if not isinstance(name, str) or not name:
+        raise RpcError(INVALID_PARAMS, "Missing tool name")
+    check_tool_allowed(name)
+    result = invoke_tool(session, name, params, on_progress)
+    content = []
+    text = result.get("text", "")
+    if text:
+        content.append({"type": "text", "text": text})
+    if not content:
+        content.append({"type": "text", "text": "(no output)"})
+    out: dict = {"content": content}
+    if result.get("is_error"):
+        out["isError"] = True
+    for key in ("cancelled", "running", "structuredContent", "_meta"):
+        if key in result:
+            out[key] = result[key]
+    return out
+
+
+def dispatch(session: MCPSession, method: str, params,
+             on_progress=None):
+    if not isinstance(method, str) or not method:
+        raise RpcError(INVALID_REQUEST, "Missing method")
+    session.touch()
+
+    if method == "initialize":
+        client_v = (params or {}).get("protocolVersion") if isinstance(
+            params, dict) else None
+        session.protocol_version = negotiate_protocol(client_v)
+        return server_info()
+    if method == "ping":
+        return {}
+    if method == "tools/list":
+        return tool_list()
+    if method == "resources/list":
+        return {"resources": list_ssh_resources()["resources"] + [terminal_resource_info(), fm_resource_info(), job_resource_info()]}
+    if method == "resources/templates/list":
+        return {"resourceTemplates": []}
+    if method == "resources/read":
+        if not isinstance(params, dict):
+            raise RpcError(INVALID_PARAMS, "Invalid resource parameters")
+        uri = params.get("uri")
+        if not isinstance(uri, str) or not uri:
+            raise RpcError(INVALID_PARAMS, "Missing resource URI")
+        try:
+            if uri in {JOB_URI,JOB_URI_V1}:
+                return job_resource(uri)
+            if uri in {FM_URI,FM_URI_V1}:
+                return fm_resource(uri)
+            return terminal_resource(uri) if uri in {TERMINAL_UI_URI, TERMINAL_UI_V7_URI, TERMINAL_UI_V6_URI, TERMINAL_UI_V5_URI, TERMINAL_UI_V4_URI, TERMINAL_UI_V3_URI, TERMINAL_UI_V2_URI, TERMINAL_UI_LEGACY_URI} else read_ssh_resource(uri)
+        except KeyError:
+            raise RpcError(INVALID_PARAMS, f"Unknown resource: {uri}")
+    if method == "tools/call":
+        params = params or {}
+        if not isinstance(params, dict):
+            raise RpcError(INVALID_PARAMS, "Invalid parameters")
+        name = params.get("name")
+        if not isinstance(name, str) or not name:
+            raise RpcError(INVALID_PARAMS, "Missing tool name")
+        args = params.get("arguments", {})
+        if not isinstance(args, dict):
+            raise RpcError(INVALID_PARAMS, "Tool arguments must be an object")
+        progress = None
+        meta = args.get("_meta") if isinstance(args, dict) else None
+        if isinstance(meta, dict) and meta.get("progressToken") is not None:
+            progress = _ProgressProxy(session, meta["progressToken"],
+                                      on_progress)
+        return call_tool(session, name, args, on_progress=progress)
+    if method == "notifications/initialized":
+        return None
+    raise RpcError(METHOD_NOT_FOUND, f"Method not found: {method}")
+
+
+class _ProgressProxy:
+
+    def __init__(self, session, token, emit) -> None:
+        self.session = session
+        self.token = token
+        self.emit = emit
+
+    def __call__(self, line: str) -> None:
+        if self.emit is not None:
+            try:
+                self.emit({"jsonrpc": "2.0", "method": "notifications/progress",
+                           "params": {"progressToken": self.token,
+                                      "progress": 0, "message": line.rstrip()}})
+            except Exception:
+                self.session.on_line = None

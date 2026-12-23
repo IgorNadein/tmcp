@@ -1,0 +1,81 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+base="$HOME/.local/share/tmcp"
+conf="$HOME/.config/tmcp"
+state="$HOME/.local/state/tmcp"
+mkdir -p "$state"
+host="$(cat "$conf/hostname")"
+url="https://$host"
+proxy="$base/mcp-auth-proxy"
+policy="$conf/auth-policy.json"
+code(){ curl -sS --max-time 3 -o /dev/null -w '%{http_code}' "$1" 2>/dev/null || true; }
+wait_code(){ local i c; for i in $(seq 1 40); do c="$(code "$1")"; [[ "$c" =~ $2 ]] && return 0; sleep 1; done; return 1; }
+running(){
+  local f="$state/$1.pid" p
+  [ -f "$f" ] || return 1
+  read -r p < "$f"
+  [[ "$p" =~ ^[0-9]+$ ]] && kill -0 "$p" 2>/dev/null && grep -zFq -- "$2" "/proc/$p/cmdline" 2>/dev/null
+}
+start_one(){
+  local name="$1" match="$2"; shift 2
+  if running "$name" "$match"; then return; fi
+  nohup "$@" >> "$state/$name.log" 2>&1 </dev/null &
+  echo "$!" > "$state/$name.pid"
+}
+stop_one(){
+  if running "$1" "$2"; then kill "$(cat "$state/$1.pid")"; fi
+}
+set_password(){
+  [ -t 0 ] && [ -t 1 ] || { echo "Use the local Termux terminal"; return 1; }
+  local a b hash
+  read -rs -p 'New password (16–72 bytes): ' a; echo
+  read -rs -p 'Repeat password: ' b; echo
+  [ "$a" = "$b" ] || { echo "Passwords differ"; return 1; }
+  hash="$(printf '%s' "$a" | "$proxy" --hash-password-stdin)"
+  unset a b
+  printf '%s' "$hash" | python -c 'import json,os,re,sys,tempfile
+p=sys.argv[1]; h=sys.stdin.read().strip()
+if not re.fullmatch(r"\$2[aby]\$(?:10|11|12|13|14)\$[./A-Za-z0-9]{53}",h): raise SystemExit("Invalid hash")
+fd,tmp=tempfile.mkstemp(dir=os.path.dirname(p))
+with os.fdopen(fd,"w") as f: json.dump({"enabled":True,"password_hash":h},f)
+os.replace(tmp,p)' "$policy"
+  unset hash
+  echo "Password configured; new OAuth enrollment enabled."
+}
+start_stack(){
+  python -c 'import json,sys,re
+p=json.load(open(sys.argv[1]))
+if not re.fullmatch(r"\$2[aby]\$(?:10|11|12|13|14)\$[./A-Za-z0-9]{53}",p.get("password_hash","")):raise SystemExit("Configure password first: tmcp --auth-password")' "$policy"
+  command -v termux-wake-lock >/dev/null && termux-wake-lock || true
+  local native_token
+  if ! running native "$base/native/launch.py"; then
+    python -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",8081))' || { echo "Port 8081 occupied"; return 1; }
+  fi
+  if ! running proxy "$proxy"; then
+    python -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",8082))' || { echo "Port 8082 occupied"; return 1; }
+  fi
+  native_token="$(cat "$conf/native-token")"
+  [ -n "$native_token" ] || { echo "Missing native token"; return 1; }
+  TERMUX_NATIVE_MCP_AUTH_TOKEN="$native_token" start_one native "$base/native/launch.py" python "$base/native/launch.py" --host 127.0.0.1 --port 8081
+  wait_code http://127.0.0.1:8081/mcp '^401$' || { echo "Native MCP failed"; return 1; }
+  TERMUX_AUTH_POLICY_FILE="$policy" PROXY_BEARER_TOKEN="$native_token" start_one proxy "$proxy" "$proxy" --external-url "$url" --no-auto-tls --listen 127.0.0.1:8082 --data-path "$base/oauth-data" http://127.0.0.1:8081
+  wait_code http://127.0.0.1:8082/mcp '^401$' || { echo "Proxy did not require authentication; tunnel not started"; return 1; }
+  running native "$base/native/launch.py" && running proxy "$proxy" || { echo "Local services not running; tunnel not started"; return 1; }
+  unset native_token
+  start_one tunnel "$conf/tunnel.yml" cloudflared tunnel --config "$conf/tunnel.yml" --protocol http2 run
+  if wait_code "$url/mcp" '^401$'; then echo "MCP ready: $url/mcp"; else echo "Tunnel not ready; check $state/tunnel.log"; return 1; fi
+}
+case "${1:-}" in
+  '') start_stack ;;
+  --auth-password) set_password ;;
+  --auth-disable) python -c 'import json,os,sys,tempfile
+p=sys.argv[1]; d=json.load(open(p)); d["enabled"]=False
+fd,t=tempfile.mkstemp(dir=os.path.dirname(p))
+with os.fdopen(fd,"w") as f: json.dump(d,f)
+os.replace(t,p)' "$policy" ;;
+  --status) for port in 8081 8082; do echo "127.0.0.1:$port HTTP $(code http://127.0.0.1:$port/mcp)"; done; echo "$url/mcp HTTP $(code "$url/mcp")" ;;
+  --stop) [ -t 0 ] || { echo "Stop locally to avoid disconnecting the active MCP request"; exit 1; }; stop_one tunnel "$conf/tunnel.yml"; stop_one proxy "$proxy"; stop_one native "$base/native/launch.py" ;;
+  --help) echo 'tmcp | --auth-password | --auth-disable | --status | --stop' ;;
+  *) echo 'Unknown argument'; exit 1 ;;
+esac

@@ -1,0 +1,152 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="tmcp-app" content="Termux Files">
+<style>
+/* SHARED_STYLE */
+.header{margin-bottom:10px}.header h3{flex:1}.toolbar{display:flex;gap:6px;margin-bottom:8px}.toolbar button{padding:8px 10px}.toolbar input{min-width:0;flex:1}
+#location{display:flex;align-items:center;gap:7px;margin-bottom:8px;min-width:0}
+#location button{padding:8px 10px}#path{font:12px var(--mono);overflow-wrap:anywhere;min-width:0;flex:1}
+#entries{border:1px solid var(--line);border-radius:12px;overflow:hidden}
+.entry{display:flex;align-items:center;gap:10px;min-width:0;padding:0 9px;border-bottom:1px solid var(--line)}.entry:last-child{border:0}
+.entry button{border:0;background:transparent;border-radius:0;text-align:left;min-width:0;justify-content:flex-start;padding:9px 0;flex:1;font-weight:400}
+.entry .entry-info{min-width:0;flex:1}.filename{display:block;overflow-wrap:anywhere;font-weight:550}.meta{display:block;color:var(--muted);font-size:11px}
+.entry .menu{flex:none;min-width:40px;justify-content:center;font-size:20px}
+.folder-icon{color:#ca9b4d}.empty{padding:18px;text-align:center;color:var(--muted)}
+.pager{display:flex;align-items:center;justify-content:space-between;margin-top:8px}.pager button{padding:6px 12px}
+#detail,#operation{border:1px solid var(--line);border-radius:12px;padding:12px;margin-top:10px}
+#detail-name{margin:0;font-size:14px;overflow-wrap:anywhere}.detail-head{display:flex;align-items:center;gap:8px}.detail-head button{margin-left:auto;padding:6px 11px}
+#detail-actions{display:flex;flex-wrap:wrap;gap:6px;margin-top:10px}#detail-actions button{padding:8px 10px;flex:1;font-size:12px}
+#preview-box{margin-top:10px;background:var(--surface);border-radius:9px;padding:10px}
+#preview{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:12;overflow:hidden}
+#preview-details summary{cursor:pointer;color:var(--muted);padding:5px 0}
+#preview-details[open]+#preview{display:none}
+#operation input{width:100%;margin:8px 0}
+#operation .row button{flex:1}
+#operation-summary{overflow-wrap:anywhere;white-space:pre-wrap}
+.danger{color:var(--color-text-danger,#c65a5a)}
+</style></head><body><div class="card">
+<header class="header"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round" aria-hidden="true"><path d="M3 7V5a2 2 0 0 1 2-2h5l3 3h6a2 2 0 0 1 2 2v11H3z"/><path d="M3 9h18"/></svg><h3>Files</h3><span class="muted">Termux</span></header>
+<div id="location"><button id="home" aria-label="Home" title="Home">⌂</button><button id="up" aria-label="Parent directory" title="Up">↑</button><span id="path">~</span></div>
+<form id="search-form" class="toolbar"><input id="search" aria-label="Filter names" placeholder="Search" type="search" maxlength="256"><button type="submit">Find</button><button id="refresh" type="button" aria-label="Refresh">↻</button><button id="new" type="button" aria-label="New folder">+</button></form>
+<div id="entries" aria-label="Files"><div class="empty">Connecting…</div></div>
+<div class="pager" id="pager" hidden><button id="prev" type="button">‹</button><span id="page-info" class="muted"></span><button id="next" type="button">›</button></div>
+<section id="detail" hidden aria-label="Selected entry">
+<div class="detail-head"><div><h4 id="detail-name"></h4><div id="detail-meta" class="muted"></div></div><button id="close-detail" aria-label="Close selection">×</button></div>
+<div id="detail-actions"><button id="view" type="button">Preview</button><button id="rename" type="button">Rename</button><button id="copy" type="button">Copy</button><button id="move" type="button">Move</button><button id="trash" type="button" class="danger">Trash</button></div>
+<div id="preview-box" hidden><details id="preview-details" hidden><summary>Full preview</summary><pre id="preview-full"></pre></details><pre id="preview"></pre><div id="preview-note" class="muted"></div></div>
+</section>
+<form id="operation" hidden><strong id="operation-title"></strong><p id="operation-summary" class="muted"></p><input id="destination" aria-label="Destination path" maxlength="4096" autocomplete="off" spellcheck="false"><div class="row"><button id="cancel" type="button">Cancel</button><button id="confirm" type="submit" class="primary">Confirm</button></div></form>
+<div class="status" id="status" role="status" aria-live="polite"></div>
+</div><script>/* SDK_BUNDLE */</script><script>
+(()=>{
+"use strict";
+const $=id=>document.getElementById(id),api=()=>window.tmcpBridge||{};
+let listing=null,selected=null,pending=null,busy=false,uncertain=false,disposed=false,started=false,filter="";
+const icons={folder:'<path d="M3 7V5h7l3 3h8v12H3z"/>',file:'<path d="M6 3h8l5 5v13H6zM14 3v6h5"/>',link:'<path d="M9 15l6-6M8 17l-2 2a4 4 0 0 1-6-6l4-4a4 4 0 0 1 6 0M16 7l2-2a4 4 0 0 1 6 6l-4 4a4 4 0 0 1-6 0" transform="translate(1 1) scale(.9)"/>'};
+function icon(kind){const s=document.createElementNS("http://www.w3.org/2000/svg","svg");s.setAttribute("viewBox","0 0 24 24");s.setAttribute("fill","none");s.setAttribute("stroke","currentColor");s.setAttribute("stroke-width","1.6");s.setAttribute("stroke-linejoin","round");s.setAttribute("aria-hidden","true");if(kind==="folder")s.classList.add("folder-icon");s.innerHTML=icons[kind]||icons.file;return s;}
+function status(text="",error=false,tone=error?"error":"neutral"){$("status").textContent=text;$("status").dataset.error=String(error);$("status").dataset.tone=tone;}
+function size(n){if(n<1024)return n+" B";if(n<1048576)return (n/1024).toFixed(1)+" KB";return (n/1048576).toFixed(1)+" MB";}
+function meta(e){return e.kind==="folder"?"Folder":e.kind==="file"?size(e.size):e.kind==="link"?"Link · unavailable":"Special file";}
+function clearSelection(){selected=null;pending=null;$("detail").hidden=true;$("operation").hidden=true;$("preview-box").hidden=true;}
+function render(){
+ const locked=busy||disposed||!!pending||!api().ready;
+ $("entries").hidden=!!selected;
+ $("pager").hidden=!!selected||!listing||listing.total<=listing.page_size;
+ $("home").disabled=locked;$("up").disabled=locked||!listing||listing.parent===null;
+ $("search").disabled=locked;$("search-form").querySelector('[type=submit]').disabled=locked;
+ $("refresh").disabled=locked;$("new").disabled=locked||uncertain||!listing;
+ for(const b of $("entries").querySelectorAll("button"))b.disabled=locked||b.dataset.inert==="true";
+ $("prev").disabled=locked||!listing||listing.offset===0;
+ $("next").disabled=locked||!listing||listing.offset+listing.page_size>=listing.total;
+ for(const id of ["rename","copy","move","trash"])$(id).disabled=locked||uncertain||!selected||(id==="copy"&&(selected.kind!=="file"||selected.size>8388608));
+ $("view").disabled=locked||!selected||selected.kind!=="file";
+ $("close-detail").disabled=busy||!!pending;$("cancel").disabled=busy;
+ $("confirm").disabled=busy||uncertain||disposed||!pending;
+ $("destination").disabled=busy;
+}
+function accept(sc){
+ if(!sc||!Array.isArray(sc.entries)||typeof sc.path!=="string")throw Error("Invalid listing");
+ listing=sc;clearSelection();$("path").textContent="~"+(sc.path?"/"+sc.path:"");
+ const box=$("entries");box.replaceChildren();
+ for(const e of sc.entries){
+  const row=document.createElement("div");row.className="entry";
+  const b=document.createElement("button");b.type="button";b.dataset.inert=String(!["file","folder"].includes(e.kind));b.append(icon(e.kind));
+  const info=document.createElement("span");info.className="entry-info";const n=document.createElement("span");n.className="filename";n.textContent=e.name;const m=document.createElement("span");m.className="meta";m.textContent=meta(e);info.append(n,m);b.append(info);
+  b.addEventListener("click",()=>{if(busy||pending)return;if(e.kind==="folder")void navigate(e.path);else select(e);});
+  row.append(b);
+  if(["folder","file"].includes(e.kind)){const menu=document.createElement("button");menu.type="button";menu.className="menu";menu.textContent="⋯";menu.setAttribute("aria-label","Actions for "+e.name);menu.addEventListener("click",()=>select(e));row.append(menu);}
+  box.append(row);
+ }
+ if(!sc.entries.length){const el=document.createElement("div");el.className="empty";el.textContent="No files";box.append(el);}
+ $("pager").hidden=sc.total<=sc.page_size;$("page-info").textContent=(sc.entries.length?sc.offset+1:0)+"–"+(sc.offset+sc.entries.length)+" / "+sc.total;
+ render();
+}
+async function call(name,args){
+ const result=await api().callTool(name,args);if(disposed)throw Error("Closed");
+ if(result?.isError||result?.structuredContent?.error)throw Object.assign(Error(result?.structuredContent?.error||"Operation failed."),{known:true});
+ if(!result?.structuredContent)throw Error("Missing result");return result.structuredContent;
+}
+async function navigate(path,query="",offset=0){
+ if(busy||pending||disposed||!api().ready)return;
+ busy=true;render();status("Loading…");
+ try{const sc=await call("fm_list",{path,query,offset});filter=query;$("search").value=query;accept(sc);uncertain=false;status("");}
+ catch(e){status(e.known?e.message:"No response. Refresh to check the directory.",true,e.known?"error":"warning");}
+ finally{busy=false;render();}
+}
+function select(e){if(busy||pending||disposed)return;selected=e;$("detail").hidden=false;$("detail-name").textContent=e.name;$("detail-meta").textContent=meta(e);$("preview-box").hidden=true;render();}
+$("close-detail").addEventListener("click",()=>{clearSelection();render();});
+$("view").addEventListener("click",async()=>{
+ if(!selected||busy||pending||disposed)return;busy=true;render();status("Loading…");
+ try{
+  const sc=await call("fm_preview",{path:selected.path,expected:selected.expected});
+  $("preview-box").hidden=false;const text=sc.binary?"Binary file · preview unavailable":String(sc.text||"");
+  const tail=text.split("\n").slice(0,12).join("\n").slice(0,720);$("preview").textContent=tail+(tail!==text?"…":"");
+  $("preview-full").textContent=text;$("preview-details").hidden=tail===text&&text.length<=100;$("preview-details").open=false;
+  $("preview-note").textContent=sc.truncated?"Preview limited to 24 KiB.":"";
+  status("");
+ }catch(e){status(e.known?e.message:"Preview unavailable.",true,e.known?"error":"warning");}
+ finally{busy=false;render();}
+});
+function start(action){
+ if(busy||pending||uncertain||disposed||!listing||(action!=="mkdir"&&!selected))return;
+ pending={action,path:selected?.path||"",expected:selected?.expected||"",base:listing.path};
+ $("operation").hidden=false;$("operation-title").textContent={mkdir:"New folder",rename:"Rename",copy:"Copy file",move:"Move",trash:"Move to trash"}[action];
+ $("destination").hidden=action==="trash";
+ $("destination").value=action==="mkdir"?"":action==="rename"?selected.name:action==="copy"?(listing.path?listing.path+"/":"")+"Copy of "+selected.name:selected?.path||"";
+ $("destination").placeholder=action==="mkdir"||action==="rename"?"Name":"Path relative to home";
+ $("operation-summary").textContent=action==="trash"?"Move "+selected.path+" to recoverable trash?":action==="mkdir"?"Create in ~/"+listing.path:action==="rename"?"Rename ~/"+selected.path:"From ~/"+selected.path+" · no overwrite";
+ render();if(action!=="trash")$("destination").focus();
+}
+for(const id of ["rename","copy","move","trash"])$(id).addEventListener("click",()=>start(id));
+$("new").addEventListener("click",()=>start("mkdir"));
+$("cancel").addEventListener("click",()=>{if(!busy){pending=null;$("operation").hidden=true;render();}});
+$("operation").addEventListener("submit",async ev=>{
+ ev.preventDefault();if(!pending||busy||uncertain||disposed)return;
+ const p=pending,v=$("destination").value;
+ if(p.action!=="trash"&&!v){status("Enter a name or destination.",true);return;}
+ if(["rename","mkdir"].includes(p.action)&&(v.includes("/")||v.includes("\\"))){status("Enter one name, not a path.",true);return;}
+ const args={action:p.action,path:p.path,expected:p.expected,confirmed:true};
+ if(p.action==="mkdir")args.path=(p.base?p.base+"/":"")+v;
+ else if(p.action==="rename")args.destination=(p.base?p.base+"/":"")+v;
+ else if(p.action!=="trash")args.destination=v;
+ busy=true;render();status("Working…");
+ let message="",error=false;
+ try{const sc=await call("fm_mutate",args);message=sc.trash_path?"Moved to ~/"+sc.trash_path:"Completed";}
+ catch(e){error=true;message=e.known?e.message:"Outcome unknown. Refresh before another operation.";if(!e.known)uncertain=true;}
+ finally{busy=false;clearSelection();render();}
+ if(disposed)return;
+ if(!error){await navigate(p.base,filter,0);if($("status").dataset.error==="true"){status(message+" · Refresh failed. Check the directory.",true);return;}}
+ status(message,error,error?(uncertain?"warning":"error"):"success");
+});
+$("home").addEventListener("click",()=>navigate(""));
+$("up").addEventListener("click",()=>{if(listing?.parent!==null&&listing)navigate(listing.parent);});
+$("refresh").addEventListener("click",()=>navigate(listing?.path||"",filter,listing?.offset||0));
+$("search-form").addEventListener("submit",e=>{e.preventDefault();navigate(listing?.path||"",$("search").value,0);});
+$("prev").addEventListener("click",()=>navigate(listing.path,filter,Math.max(0,listing.offset-listing.page_size)));
+$("next").addEventListener("click",()=>navigate(listing.path,filter,listing.offset+listing.page_size));
+function sync(){if(disposed)return;if(!started&&api().ready&&api().toolOutput!==null){started=true;const sc=api().toolOutput;if(sc&&Array.isArray(sc.entries))accept(sc);else status(sc?.error||"Cannot open directory. Select Home.",true);}render();}
+window.addEventListener("tmcp:result",sync);
+window.addEventListener("tmcp:unavailable",()=>status("Connection unavailable. Reopen Files.",true));
+window.addEventListener("tmcp:teardown",()=>{disposed=true;clearSelection();render();});
+sync();
+})();
+</script></body></html>

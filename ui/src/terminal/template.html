@@ -1,0 +1,229 @@
+<!doctype html>
+<html lang="en"><head><meta name="tmcp-app" content="Termux command console"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+/* SHARED_STYLE */
+select{width:100%;margin-bottom:10px;font-size:14px}
+.output{background:#12161d;color:#e3e7ed;border-radius:12px;padding:12px;margin-bottom:10px}
+#output-details summary{cursor:pointer;color:#aab4c1;font-size:12px;padding:2px 0 8px}
+#output-details[open]+#output-preview{display:none}
+#output-preview{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:12;overflow:hidden}
+.shell{display:flex;align-items:center;gap:8px;border:1px solid var(--line);border-radius:11px;background:var(--surface);padding:0 12px;margin-bottom:8px}
+.shell:focus-within{outline:1px solid currentColor}
+.prompt{font:600 14px var(--mono);color:var(--muted);white-space:nowrap}
+#command{min-width:0;flex:1;border:0;background:transparent;padding:10px 0;font:16px var(--mono);outline:none}
+#command:focus-visible{outline:none}
+.actions{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:6px}
+.actions button{padding:9px 3px;font-size:12px;flex-direction:column;gap:4px;min-height:56px}
+#confirmrow{margin-top:8px}#ack{width:100%;margin-top:8px}
+#sudo-host{margin-top:12px;border-top:1px solid var(--line);padding-top:12px}
+@media(min-width:500px){.actions button{flex-direction:row;min-height:44px}}
+</style></head>
+<body><div class="card">
+<header class="header"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 7 6 5-6 5m8 0h6"/></svg><h3>Terminal</h3><span class="spacer"></span><span id="session" class="muted" role="status">Connecting…</span></header>
+<select id="host" aria-label="Target"><option value="">Termux · Local</option></select>
+<div class="output" id="terminal-output">
+<details id="output-details" hidden><summary id="output-summary">Full output</summary><pre id="screen"></pre></details>
+<pre id="output-preview" aria-live="polite"></pre>
+</div>
+<form id="command-form">
+<div class="shell"><span class="prompt" aria-hidden="true">~ $</span><input id="command" type="text" aria-label="Command (no passwords or tokens)" title="Command — no passwords or tokens" spellcheck="false" autocomplete="off" autocapitalize="none" enterkeyhint="go" placeholder="ls -la"></div>
+<div class="actions">
+<button id="run" type="submit" class="primary"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m8 5 12 7-12 7z"/></svg>Run</button>
+<button id="refresh" type="button" aria-label="Refresh output"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 11a8 8 0 0 0-14-5L3 9m0-5v5h5m-4 4a8 8 0 0 0 14 5l3-3m0 5v-5h-5"/></svg>Refresh</button>
+<button id="interrupt" type="button" title="Ctrl+C" aria-label="Interrupt (Ctrl+C)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>Stop</button>
+<button id="close" type="button" aria-label="Close local session"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v9m-6-6a9 9 0 1 0 12 0"/></svg>Close</button>
+</div></form>
+<div class="row" id="confirmrow" hidden><button id="confirm" type="button" class="primary">Confirm command</button><button id="reject" type="button">Cancel</button></div>
+<div id="status" class="status" role="status" aria-live="polite"></div>
+<button id="ack" type="button" hidden>Continue</button>
+<div class="muted" id="credential-note">No passwords or tokens.</div>
+<div id="sudo-host" hidden></div>
+<template id="sudo-template"><style>/* SHARED_STYLE_SUDO */
+/* SUDO_STYLE */</style><!-- SUDO_PANEL --></template>
+</div><script>/* SDK_BUNDLE */</script><script>
+/* SUDO_CONTROLLER */
+(function(){
+"use strict";
+const $=id=>document.getElementById(id);
+const api=()=>window.tmcpBridge||{};
+let session=null, busy=false, pending=null, profilesLoaded=false, closed=false, uncertain=false, disposed=false;
+let sudoPanel=null, sudoActive=false;
+function parseSudo(command){
+  if(!/^sudo(?:[ \t]|$)/.test(command))return null;
+  const root=command.slice(4).trim();
+  // Do not change the meaning of sudo flags, shell operators or expansions.
+  // Route only literal, direct commands. More complex root shell commands
+  // use the existing standalone sudo tool with explicit approval.
+  const simple=/^[A-Za-z0-9_./][A-Za-z0-9_./-]*(?:[ \t]+(?:[A-Za-z0-9_./:@%+=,-]+|'[^'\r\n]*'|"[^"\\$`\r\n]*"))*$/;
+  return {root, supported:simple.test(root)};
+}
+function closeSudo(){
+  sudoPanel?.destroy();sudoPanel=null;sudoActive=false;
+  $("sudo-host").replaceChildren();$("sudo-host").hidden=true;
+  $("terminal-output").hidden=false;
+}
+function finishSudo(sc){
+  if(disposed)return;
+  closeSudo();
+  if(sc.status==="delegated"){
+    uncertain=true;status("Secure form requested in chat. Check its result before continuing.","warning");
+  }else if(sc.status==="auth_uncertain"){
+    uncertain=true;setOutput(typeof sc.output==="string"?sc.output:"");
+    status("Authorization uncertain. Verify the original operation; do not repeat.","warning");
+  }else{
+    setOutput(typeof sc.output==="string"?sc.output:"");
+    status(sc.status==="done"?"Completed"+(typeof sc.returncode==="number"?" · Exit: "+sc.returncode:""):sc.status==="cancelled"?"Cancelled":sc.status==="expired"?"Expired":"Failed",sc.status==="done"?"success":sc.status==="cancelled"?"muted":sc.status==="expired"?"warning":"error");
+  }
+  $("command").value="";render();
+}
+function showSudo(result){
+  sudoActive=true;
+  const container=$("sudo-host"), host=document.createElement("section");
+  const root=host.attachShadow({mode:"open"});
+  root.appendChild($("sudo-template").content.cloneNode(true));
+  container.replaceChildren(host);container.hidden=false;
+  let initial=result;
+  const adapter=()=>({...api(),toolOutput:initial?.structuredContent||{},toolResponseMetadata:initial?._meta||{}});
+  sudoPanel=mountSudo(root,adapter,{embedded:true,onFinish:finishSudo,onProgress:sc=>{
+    if(!disposed&&sudoActive&&sc.status==="running"&&typeof sc.output==="string")setOutput(sc.output,true);
+  },onMinimized:value=>{
+    $("terminal-output").hidden=value;
+    if(value)$("output-details").open=false;
+  }});
+  initial=null;
+  render();
+}
+function status(s,tone="neutral"){$("status").textContent=s;$("status").dataset.tone=tone;}
+function setOutput(value,preserveExpansion=false){
+  const text=typeof value==="string"?value:"";
+  const lines=text.split("\n");
+  const recent=lines.slice(-12).join("\n");
+  const preview=recent.slice(-720);
+  const clipped=preview!==text||text.length>100;
+  $("screen").textContent=text;
+  $("output-preview").textContent=(clipped?"…\n":"")+preview;
+  if(!preserveExpansion||!clipped)$("output-details").open=false;
+  $("output-details").hidden=!clipped;
+  $("output-summary").textContent="Full output ("+lines.length+" lines)";
+}
+
+function render(){
+  const local=!$("host").value;
+  $("command-form").hidden=sudoActive;
+  $("credential-note").hidden=sudoActive;
+  $("run").disabled=disposed||sudoActive||busy||uncertain||!api().ready||!$("command").value.trim()||(local&&(!session||closed));
+  $("ack").hidden=!uncertain; $("ack").disabled=disposed||busy||sudoActive;
+  $("refresh").disabled=disposed||sudoActive||busy||!api().ready||!local||!session||closed;
+  $("interrupt").disabled=disposed||sudoActive||busy||!api().ready||!local||!session||closed;
+  $("close").disabled=disposed||sudoActive||busy||!api().ready||!session||closed;
+  $("confirmrow").hidden=!pending||sudoActive;
+  $("confirm").disabled=busy||sudoActive||!pending;
+  $("host").disabled=busy||sudoActive;
+  $("command").disabled=busy||sudoActive;
+}
+function textOf(result){
+  return (result&&result.content||[]).filter(x=>x.type==="text"&&typeof x.text==="string").map(x=>x.text).join("\n");
+}
+function sync(){
+ const out=api().toolOutput||{};
+ if(!session&&typeof out.session==="string"&&out.session){
+   session=out.session;
+   $("session").textContent="Connected"; $("session").title=session;
+   setOutput(out.screen||"");
+ }
+ render();
+ if(!profilesLoaded&&api().ready&&typeof api().callTool==="function"){
+   profilesLoaded=true;void profiles();
+ }
+}
+async function profiles(){
+ try{
+  const result=await api().callTool("ssh_profiles",{});
+  for(const p of (result.structuredContent||{}).profiles||[]){
+    if(typeof p.name!=="string"||!p.name)continue;
+    const o=document.createElement("option");o.value=p.name;o.textContent=p.name;$("host").appendChild(o);
+  }
+ }catch(_){status("SSH unavailable","warning");}
+}
+async function call(name,args){
+ if(typeof api().callTool!=="function")throw new Error("Tool bridge is not available in this client.");
+ return await api().callTool(name,args);
+}
+function clearPending(){pending=null;render();}
+async function execute(target,confirmed){
+ if(busy||uncertain||disposed||sudoActive||!api().ready)return;
+ const elevated=parseSudo(target.cmd);
+ if(elevated){
+   if(!target.host){status("Sudo is available for SSH targets only.","warning");return;}
+   if(!elevated.supported){status("Use a direct sudo command without sudo options, expansions or shell operators.","warning");return;}
+   if(!confirmed){pending=target;status("Run as root on "+target.host+"?","warning");render();return;}
+ }
+ busy=true;pending=null;render();status("Running…");
+ try{
+  const result=elevated
+   ? await call("ssh_sudo_start",{profile:target.host,command:elevated.root,confirmed:true})
+   : target.host
+   ? await call("ssh_run",{profile:target.host,command:target.cmd,confirmed})
+   : await call("terminal_run",{session:target.session,cmd:target.cmd,confirmed});
+  if(disposed)return;
+  const sc=result.structuredContent||{};
+  if(elevated&&sc.auth_required===true&&sc.request_id&&sc.status==="pending_auth"&&!result.isError){
+    status("");showSudo(result);return;
+  }
+  if(elevated&&sc.auth_required===false&&["done","failed"].includes(sc.status)){
+    finishSudo(sc);return;
+  }
+  if(sc.requires_confirmation===true&&!confirmed){
+    pending=target;
+    status(textOf(result)||"Confirmation required.","warning");
+  }else{
+    setOutput(typeof sc.output==="string"?sc.output:textOf(result));
+    status(result.isError?"Command failed or blocked.":("returncode" in sc?(sc.returncode===0?"Completed":"Failed")+" · Exit: "+sc.returncode:"Sent"),result.isError?"error":("returncode" in sc?sc.returncode===0?"success":"error":"neutral"));
+    if(!result.isError)$("command").value="";
+  }
+ }catch(e){
+   uncertain=true;
+   status("No response. Check the result before continuing. Do not repeat.","warning");
+ }
+ finally{busy=false;render();}
+}
+$("ack").addEventListener("click",()=>{
+ if(disposed||!uncertain||busy||sudoActive)return;
+ uncertain=false; $("command").value=""; status("Ready");render();
+});
+$("command-form").addEventListener("submit",event=>{
+ event.preventDefault();
+ const cmd=$("command").value.trim(),host=$("host").value;
+ if(!cmd||busy||uncertain||sudoActive||(!host&&(!session||closed)))return;
+ void execute({cmd,host,session},false);
+});
+$("confirm").addEventListener("click",()=>{
+ if(!pending||busy||pending.cmd!==$("command").value.trim()||pending.host!==$("host").value||pending.session!==session){clearPending();return;}
+ void execute(pending,true);
+});
+$("reject").addEventListener("click",()=>{clearPending();status("Cancelled","muted");});
+$("command").addEventListener("input",clearPending);
+$("host").addEventListener("change",()=>{clearPending();setOutput("");status($("host").value?"SSH · single command":"");});
+async function localAction(name,args){
+ if(disposed||busy||sudoActive||!api().ready||!session||closed)return;
+ busy=true;pending=null;render();
+ try{
+   const r=await call(name,{session,...args});
+   if(name==="terminal_read")setOutput(textOf(r));
+   if(name==="terminal_close"&&!r.isError){closed=true;$("session").textContent="Closed";}
+   status(r.isError?textOf(r):name==="terminal_read"?"":name==="terminal_close"?"Closed":"Interrupted",r.isError?"error":"muted");
+ }catch(e){
+   if(name!=="terminal_read")uncertain=true;
+   status("No response. "+(name==="terminal_read"?"You can refresh the output again.":"Check the original terminal operation before continuing."),"warning");
+ }
+ finally{busy=false;render();}
+}
+$("refresh").addEventListener("click",()=>localAction("terminal_read",{max_bytes:12000}));
+$("interrupt").addEventListener("click",()=>localAction("terminal_send",{data:"\u0003"}));
+$("close").addEventListener("click",()=>localAction("terminal_close",{}));
+window.addEventListener("tmcp:result",sync);
+window.addEventListener("tmcp:unavailable",()=>status("Could not connect to the MCP client. Reopen this console.","warning"));
+window.addEventListener("tmcp:teardown",()=>{disposed=true;closeSudo();render();});
+sync();
+})();
+</script></body></html>

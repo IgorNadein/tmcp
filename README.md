@@ -17,3 +17,7 @@ Read [PORTABLE.md](PORTABLE.md). Never share account-level Cloudflare credential
 The legacy deployment-specific CLI is not distributed. Full X11/Chromium provisioning and seamless upgrades are not included in this pilot.
 
 Authorized MCP clients can perform actions with the Termux app's permissions. Only authorize clients you trust.
+
+## Licensing
+
+See [LICENSES.md](LICENSES.md) for component licenses, provenance and outstanding distribution review. TMCP is not distributed under one blanket license.
